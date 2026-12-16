@@ -419,6 +419,7 @@ runtime_save() {
     printf 'bypass_cn_ip_v6="%s"\n' "${bypass_cn_ip_v6}"
     printf 'force_proxy_cidrs=(%s)\n' "${force_proxy_cidrs[*]}"
     printf 'force_proxy_cidrs6=(%s)\n' "${force_proxy_cidrs6[*]}"
+    [ -z "${google_probe_id}" ] || printf 'google_probe_id="%s"\n' "${google_probe_id}"
     printf 'box_user="%s"\n' "${box_user}"
     printf 'box_group="%s"\n' "${box_group}"
   } >"${runtime_iptables_env}" 2>/dev/null
@@ -1984,6 +1985,22 @@ setup_tproxy_external_chain() {
   finish_external_chain mangle BOX_EXTERNAL
 }
 
+setup_coloros_google_probe() {
+  [ "${coloros_google_probe:-false}" = "true" ] || return 0
+  [ "${network_mode}" = "tproxy" ] && [ "${performance_mode}" = "false" ] && [ "${proxy_tcp}" = "true" ] || return 0
+  case "${proxy_mode}" in
+    whitelist|white) uid_list_has_entries || return 0 ;;
+    *) return 0 ;;
+  esac
+  dns_should_use_mihomo_forward && dns_udp_enabled && [ "${mihomo_enhanced_mode}" = "redir-host" ] || return 0
+  grep -q '^com\.oplus\.battery[[:space:]]1000[[:space:]]' "${system_packages_file}" || return 0
+
+  # ColorOS 的检测进程与其他系统组件共用 UID, 只将两个端口交给独立的目的地址链.
+  ensure_chain mangle BOX_GMS_PROBE
+  ensure_rule_append mangle BOX_LOCAL -p tcp -m owner --uid-owner 1000 -m multiport --dports 80,443 -j BOX_GMS_PROBE
+  google_probe_id=$$
+}
+
 setup_tproxy_local_chain() {
   if tproxy_performance_chain_enabled; then
     setup_tproxy_perf_local_chain
@@ -1997,6 +2014,7 @@ setup_tproxy_local_chain() {
   append_cnip_force_proxy_local_rules mangle BOX_LOCAL mark
   append_mark_force_proxy_destination_rules mangle BOX_LOCAL
   append_common_bypass_rules mangle BOX_LOCAL
+  setup_coloros_google_probe
   apply_local_proxy_rules mangle BOX_LOCAL mark
   finish_local_chain mangle BOX_LOCAL
 }
@@ -2931,6 +2949,7 @@ stop_tproxy() {
 
   cleanup_external_chain_common mangle BOX_EXTERNAL
   cleanup_local_chain_common mangle BOX_LOCAL
+  cleanup_chain_fast mangle BOX_GMS_PROBE
   cleanup_perf_chains mangle \
     "$(tproxy_perf_pre_ip_chain)" \
     "$(tproxy_perf_pre_if_chain)" \
@@ -3106,6 +3125,7 @@ log_iptables_results() {
   [ -n "$applied_uids" ] && log Debug "UID 列表: ${applied_uids}"
 }
 
+google_probe_id=""
 runtime_loaded="false"
 if [ "$1" = "disable" ]; then
   if runtime_load >/dev/null 2>&1; then
@@ -3229,7 +3249,15 @@ if [[ "${network_mode}" == @(redirect|mixed|tproxy|enhance) ]]; then
       esac
       runtime_save
       [ $1 = "renew" ] && log Debug "重启 iptables 透明代理规则完成。"
-      bin_alive && log Info "${bin_name} 已连接。"
+      bin_alive || exit 1
+      log Info "${bin_name} 已连接。"
+      if [ -n "${google_probe_id}" ]; then
+        (
+          trap '' HUP
+          . "${scripts_dir}/box.google"
+          watch_google_probe "${bin_dir}" "${mihomo_config}" "${runtime_iptables_env}" "${fwmark}" 8<"${scripts_dir}/box.google"
+        ) </dev/null >/dev/null 2>&1 &
+      fi
       ;;
     disable)
       cleanup_mode="all"
