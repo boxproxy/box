@@ -1419,40 +1419,227 @@ webroot() {
   path_webroot="/data/adb/modules/box_for_root/webroot/index.html"
   touch "$path_webroot"
   if [[ "${bin_name}" = @(mihomo|sing-box) ]]; then
-    echo -e '
-  <!DOCTYPE html>
+    panel_host="${ip_port%:*}"
+    panel_port="${ip_port##*:}"
+    case "${panel_host}" in
+      "0.0.0.0"|"*"|"::"|"[::]") panel_host="127.0.0.1" ;;
+    esac
+    if [ -z "${panel_host}" ] || [ -z "${panel_port}" ] || [ "${panel_host}" = "${panel_port}" ]; then
+      panel_host="127.0.0.1"
+      panel_port="9090"
+    fi
+    cat > "$path_webroot" <<'BOX_WEBUI'
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Box for Root</title>
+<style>
+  :root {
+    --bg: #f2f4f8;
+    --card: #ffffff;
+    --text: #14161c;
+    --muted: #8b92a6;
+    --line: rgba(20, 22, 28, .08);
+    --accent: #2f6bff;
+    --accent-soft: rgba(47, 107, 255, .10);
+    --shadow: 0 18px 46px rgba(20, 26, 46, .10), 0 2px 8px rgba(20, 26, 46, .05);
+    --ok: #1d9e57;
+    --ok-soft: #e6f7ec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0d12;
+      --card: #151821;
+      --text: #f1f3f9;
+      --muted: #8b92a8;
+      --line: rgba(255, 255, 255, .08);
+      --accent: #5b8cff;
+      --accent-soft: rgba(91, 140, 255, .16);
+      --shadow: 0 18px 46px rgba(0, 0, 0, .45);
+      --ok: #4ade80;
+      --ok-soft: rgba(34, 197, 94, .16);
+    }
+  }
+  * { box-sizing: border-box; }
+  html { margin: 0; height: 100%; }
+  body { margin: 0; min-height: 100%; min-height: 100dvh; }
+  body {
+    font-family: system-ui, -apple-system, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: radial-gradient(520px 360px at 50% -10%, var(--accent-soft), transparent 70%), var(--bg);
+    color: var(--text);
+    display: grid; place-items: center;
+    padding: 24px 18px calc(24px + env(safe-area-inset-bottom));
+    -webkit-tap-highlight-color: transparent;
+  }
+  .card {
+    width: min(360px, 100%);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 28px;
+    padding: 34px 24px 26px;
+    text-align: center;
+    box-shadow: var(--shadow);
+    animation: rise .4s cubic-bezier(.2, .8, .2, 1) both;
+  }
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: none; }
+  }
+  .logo {
+    width: 72px; height: 72px; margin: 0 auto;
+    border-radius: 22px; display: grid; place-items: center;
+    color: #fff; background: var(--accent);
+    box-shadow: 0 14px 28px var(--accent-soft), inset 0 1px 0 rgba(255, 255, 255, .35);
+  }
+  .logo svg { width: 34px; height: 34px; display: block; }
+  h1 { margin: 18px 0 6px; font-size: 23px; font-weight: 800; letter-spacing: -.3px; }
+  .sub { margin: 0; font-size: 13.5px; color: var(--muted); }
+  .chips { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin: 18px 0 22px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 11px; border-radius: 999px;
+    font-size: 12px; font-weight: 600;
+    background: var(--accent-soft); color: var(--accent);
+    max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .chip .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .chip.ok { background: var(--ok-soft); color: var(--ok); }
+  .btn {
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    width: 100%; padding: 14px 18px; border-radius: 999px;
+    background: var(--accent); color: #fff;
+    font-size: 15px; font-weight: 700; text-decoration: none;
+    box-shadow: 0 12px 24px var(--accent-soft);
+    transition: transform .15s ease, filter .15s ease;
+  }
+  .btn:active { transform: scale(.97); filter: brightness(.96); }
+  .btn svg { width: 18px; height: 18px; }
+  .hint { margin-top: 14px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .warn-chip { background: var(--accent-soft); color: var(--accent); }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3 4 7.5v9L12 21l8-4.5v-9z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/>
+      </svg>
+    </div>
+    <h1>Box for Root</h1>
+    <p class="sub">透明代理控制台</p>
+    <div class="chips">
+      <span class="chip ok"><span class="dot"></span>内核 __CORE__</span>
+      <span class="chip">__PANEL_URL__</span>
+    </div>
+    <a class="btn" id="enter" href="__PANEL_URL__">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+      进入 WebUI 面板
+    </a>
+    <div class="hint"><span id="count">2</span> 秒后自动进入面板…</div>
+  </main>
   <script>
-      document.location = 'http://127.0.0.1:9090/ui/'
+    (function () {
+      var url = "__PANEL_URL__";
+      var enter = document.getElementById("enter");
+      var count = document.getElementById("count");
+      var sec = 2;
+      var timer = setInterval(function () {
+        sec -= 1;
+        if (count) count.textContent = String(Math.max(0, sec));
+        if (sec <= 0) {
+          clearInterval(timer);
+          window.location.replace(url);
+        }
+      }, 1000);
+      if (enter) enter.addEventListener("click", function () { clearInterval(timer); });
+    })();
   </script>
-  </html>
-  ' > $path_webroot
-    sed -i "s#document\.location =.*#document.location = 'http://$ip_port/ui/'#" $path_webroot
+</body>
+</html>
+BOX_WEBUI
+    sed -i "s#__PANEL_URL__#http://${panel_host}:${panel_port}/ui/#g; s#__CORE__#${bin_name}#g" "$path_webroot"
   else
-   echo -e '
-  <!DOCTYPE html>
-  <html lang="zh-CN">
-  <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>不支持WebUI</title>
-      <style>
-          body {
-              font-family: Arial, sans-serif;
-              text-align: center;
-              padding: 50px;
-          }
-          h1 {
-              color: red;
-          }
-      </style>
-  </head>
-  <body>
-      <h1>不支持WebUI</h1>
-      <p>抱歉，xray/v2ray 不支持所需的WebUI功能。</p>
-  </body>
-  </html>' > $path_webroot
+    cat > "$path_webroot" <<'BOX_WEBUI'
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Box for Root</title>
+<style>
+  :root {
+    --bg: #f2f4f8;
+    --card: #ffffff;
+    --text: #14161c;
+    --muted: #8b92a6;
+    --line: rgba(20, 22, 28, .08);
+    --accent: #2f6bff;
+    --accent-soft: rgba(47, 107, 255, .10);
+    --shadow: 0 18px 46px rgba(20, 26, 46, .10), 0 2px 8px rgba(20, 26, 46, .05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0d12; --card: #151821; --text: #f1f3f9; --muted: #8b92a8;
+      --line: rgba(255, 255, 255, .08); --accent: #5b8cff;
+      --accent-soft: rgba(91, 140, 255, .16); --shadow: 0 18px 46px rgba(0, 0, 0, .45);
+    }
+  }
+  * { box-sizing: border-box; }
+  html { margin: 0; height: 100%; }
+  body {
+    margin: 0; min-height: 100%; min-height: 100dvh;
+    font-family: system-ui, -apple-system, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: radial-gradient(520px 360px at 50% -10%, var(--accent-soft), transparent 70%), var(--bg);
+    color: var(--text); display: grid; place-items: center;
+    padding: 24px 18px calc(24px + env(safe-area-inset-bottom));
+    -webkit-tap-highlight-color: transparent;
+  }
+  .card {
+    width: min(360px, 100%); background: var(--card); border: 1px solid var(--line);
+    border-radius: 28px; padding: 34px 24px 28px; text-align: center; box-shadow: var(--shadow);
+    animation: rise .4s cubic-bezier(.2, .8, .2, 1) both;
+  }
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: none; }
+  }
+  .logo {
+    width: 72px; height: 72px; margin: 0 auto; border-radius: 22px;
+    display: grid; place-items: center; color: var(--accent); background: var(--accent-soft);
+  }
+  .logo svg { width: 34px; height: 34px; display: block; }
+  h1 { margin: 18px 0 8px; font-size: 21px; font-weight: 800; letter-spacing: -.3px; }
+  .sub { margin: 0; font-size: 13.5px; line-height: 1.7; color: var(--muted); }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; margin-top: 18px;
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--accent-soft); color: var(--accent);
+  }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/>
+      </svg>
+    </div>
+    <h1>不支持 WebUI</h1>
+    <p class="sub">当前内核 __CORE__ 不提供 external-controller 面板。<br>请切换到 mihomo 或 sing-box 内核后再打开。</p>
+    <div class="chip">内核 __CORE__</div>
+  </main>
+</body>
+</html>
+BOX_WEBUI
+    sed -i "s#__CORE__#${bin_name}#g" "$path_webroot"
   fi
-  log Info "已生成/更新 WebUI 页面: ${path_webroot} → http://${ip_port}/ui/ (内核: ${bin_name})"
+  if [[ "${bin_name}" = @(mihomo|sing-box) ]]; then
+    log Info "已生成/更新 WebUI 页面: ${path_webroot} → http://${panel_host:-127.0.0.1}:${panel_port:-9090}/ui/ (内核: ${bin_name})"
+  else
+    log Info "已生成/更新 WebUI 页面: ${path_webroot} (内核: ${bin_name} 不支持 WebUI)"
+  fi
 }
 
 bond0() {
