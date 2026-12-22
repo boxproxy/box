@@ -1,12 +1,16 @@
 #!/system/bin/sh
-# 由 box.iptables 在双栈规则提交后加载. 同步检测地址, 按配置复查移动数据失败缓存.
+# 由 box.iptables 在双栈规则提交后加载, 只同步 Google 连通性检测的目标地址.
 
 google_probe_answers() {
-  local family="$1"
-  [ "${probe_ready}" = true ] || return 1
-  "${probe_curl}" -q -fs --noproxy '*' -m 3 "http://127.0.0.1:${probe_port}/dns/query?name=www.google.com&type=${family}" |
-    "${probe_yq}" -p=json -r 'select(.Status == 0) | .Answer[] | select(.name == "www.google.com.") | [.type, .TTL, .data] | @tsv' - |
-    awk -v family="${family}" '
+  local family="$1" response rows
+  [ "$probe_ready" = true ] || return 1
+  response=$("$probe_curl" -q -fs --noproxy '*' -m 3 "http://127.0.0.1:${probe_port}/dns/query?name=www.google.com&type=${family}") || return 1
+  # NOERROR 空答案是有效结果. 查询、解析失败时不能让管道末尾的 awk 掩盖错误.
+  rows=$(printf '%s\n' "$response" | "$probe_yq" -p=json -r -e '
+    select(.Status == 0 and (.Answer == null or (.Answer | tag == "!!seq"))) |
+    (.Answer // []) | map(select(.name == "www.google.com.") | [.type, .TTL, .data] | @tsv) | join("\n")
+  ' - 2>/dev/null) || return 1
+  printf '%s\n' "$rows" | awk -v family="$family" -v now="$2" '
       NF != 3 || $2 !~ /^[0-9]+$/ || length($2) > 9 { next }
       family == "A" && $1 == 1 {
         if (split($3, octet, "[.]") != 4) next
@@ -15,31 +19,43 @@ google_probe_answers() {
             (octet[1] == 100 && octet[2] >= 64 && octet[2] <= 127) ||
             (octet[1] == 172 && octet[2] >= 16 && octet[2] <= 31) ||
             $3 ~ /^(192[.]0[.](0|2)|198[.]51[.]100|203[.]0[.]113)[.]/) next
-        print $2, $3
+        printf "%.0f %s\n", now + $2, $3
       }
       family == "AAAA" && $1 == 28 && $3 ~ /^[23][a-f0-9][a-f0-9][a-f0-9]:[a-f0-9:]+$/ {
         if ($3 ~ /:::|::.*::|[^:]:$/ || $3 ~ /^(2001:(0*|0*db8):|2002:)/) next
         n = split($3, part, ":")
         if (index($3, "::") ? n > 8 + ($3 ~ /::$/) : n != 8) next
         for (i = 1; i <= n; i++) if (length(part[i]) > 4) next
-        print $2, $3
+        printf "%.0f %s\n", now + $2, $3
       }
     '
 }
 
 sync_google_probe() {
-  local tool="$1" family="$2" mask="$3" current addr ttl wanted=" "
+  local tool="$1" family="$2" mask="$3" current addr ttl wanted=" " answers expires stale=false
   current=$("${tool}" -w 2 -t mangle -S BOX_GMS_PROBE) || return 1
-  # 只使用上面校验过的 TTL 和地址. 先添加新记录, 再删除已轮换的地址.
-  while read -r ttl addr; do
-    [ -n "${addr}" ] || continue
+  # 按地址族保存绝对过期时间, 切网失败或连续失败都不能续期.
+  if answers=$(google_probe_answers "$family" "$SECONDS"); then
+    if [ "$family" = A ]; then last_a=$answers; else last_aaaa=$answers; fi
+  else
+    stale=true
+    if [ "$family" = A ]; then answers=$last_a; else answers=$last_aaaa; fi
+    [ "$delay" -le 15 ] || delay=15
+  fi
+  while read -r expires addr; do
+    [ -n "$addr" ] || continue
+    ttl=$((expires - SECONDS))
+    if [ "$stale" = true ]; then
+      [ "$ttl" -gt 0 ] || continue
+      [ "$dns_retry_at" -le "$expires" ] || dns_retry_at=$expires
+    fi
     if "${tool}" -w 2 -t mangle -C BOX_GMS_PROBE -d "${addr}/${mask}" -j MARK --set-xmark "${fwmark}" 2>/dev/null ||
        "${tool}" -w 2 -t mangle -A BOX_GMS_PROBE -d "${addr}/${mask}" -j MARK --set-xmark "${fwmark}"; then
       wanted="${wanted}${addr} "
       [ "${ttl}" -ge "${delay}" ] || delay="${ttl}"
     fi
   done <<EOF
-$(google_probe_answers "${family}")
+$answers
 EOF
   for addr in $(printf '%s\n' "${current}" | awk '$1 == "-A" && $3 == "-d" {split($4,a,"/"); print a[1]}'); do
     case "${wanted}" in *" ${addr} "*) continue ;; esac
@@ -48,7 +64,7 @@ EOF
   if [ "${family}" = A ] && [ "${wanted}" = " " ]; then
     [ "${warned}" = true ] || log Warning "未取得 Google 检测地址, 请检查 Mihomo 本地控制器和 DNS."
     warned=true
-    delay=15
+    [ "$delay" -le 15 ] || delay=15
   elif [ "${family}" = A ]; then
     warned=false
   fi
@@ -61,102 +77,6 @@ google_probe_current() {
 
 google_probe_controller_ready() {
   ss -lntp | awk -v port=":$probe_port$" '$4 ~ port && /mihomo/ { found=1 } END { exit !found }'
-}
-
-# 已核对的 ColorOS 17 固件通过 isub 30 和 iphonesubinfo 10 读取默认数据订阅和 IMSI.
-# IMSI 仅在本机管道中计算 SHA-256, 取前 8 字节匹配系统缓存, 不写文件和日志.
-google_data_sim_key() {
-  local raw sub
-  raw=$(timeout 3 service call isub 30 | awk 'NR==1 && $3=="00000000" && length($4)==8 && $4~/^0[0-9a-f]+$/ {print $4}')
-  [ -n "$raw" ] || return 1
-  sub=$((0x$raw))
-  [ "$sub" -gt 0 ] && [ "$sub" = "$(timeout 3 settings get global multi_sim_data_call)" ] || return 1
-  timeout 3 service call iphonesubinfo 10 i32 "$sub" s16 com.android.shell s16 "" |
-    awk '
-      $1 ~ /^0x[0-9a-fA-F]+:$/ {
-        for (i=2; i<=5; i++) if (length($i)==8 && $i~/^[0-9a-fA-F]+$/) {
-          n++
-          if (n==1 && $i!="00000000") bad=1
-          if (n==2) len=$i
-          if (n<=2) continue
-          # Parcel 的每个 32 位字先取低位 UTF-16 字符.
-          for (j=5; j>=1; j-=4) {
-            v=substr($i,j,4)
-            if (v~/^003[0-9]$/ && !end) digits=digits substr(v,4)
-            else if (v=="0000") end=1
-            else bad=1
-          }
-        }
-      }
-      END { if (!bad && end && length(digits)>=10 && length(digits)<=16 && sprintf("%08x",length(digits))==len) printf "%s",digits }
-    ' | sha256sum | awk 'length($1)==64 && $1!~/^e3b0c44298fc1c14/ {print substr($1,1,16)}'
-}
-
-# 缓存的每一项为当前固件定义的 16 位小写十六进制摘要和 S/F.
-google_cache_without_failure() {
-  printf '%s\n' "$1" | awk -F ';' -v key="$2" '
-    NR != 1 || NF > 8 { bad=1; next }
-    {
-      for (i=1; i<=NF; i++) {
-        id=substr($i,1,16)
-        if (length($i)!=18 || $i !~ /^[0-9a-f]+=[SF]$/ || seen[id]++) { bad=1; break }
-        if ($i==key "=F") { found=1; continue }
-        out=out (out=="" ? "" : ";") $i
-      }
-    }
-    END { if (bad || !found) exit 1; print out }
-  '
-}
-
-repair_google_mobile_cache() {
-  local key=oplus_google_mobile_probe_cache old sim new reply
-  old=$(timeout 3 settings --user 0 get secure "$key") || return 1
-  case ";$old;" in *'=F;'*) ;; *) return 0 ;; esac
-  [ "$(timeout 3 am get-current-user)" = 0 ] || return 0
-  sim=$(google_data_sim_key)
-  [ -n "$sim" ] || return 0
-  new=$(google_cache_without_failure "$old" "$sim") || return 0
-
-  reply=$("$probe_curl" -q -4 -fs --noproxy '*' --connect-timeout 7 -m 9 -o /dev/null \
-    -w '%{http_code} %{remote_ip}' https://www.google.com/generate_204) || return 1
-  case "$reply" in '204 '?*) ;; *) return 1 ;; esac
-  # 重载时会先拆规则再更新快照. 核对实际跳转和 HTTPS 对端, 防止旧监听写回.
-  google_probe_controller_ready &&
-    iptables -w 2 -t mangle -C OUTPUT -j BOX_LOCAL &&
-    iptables -w 2 -t mangle -C BOX_LOCAL -p tcp -m owner --uid-owner 0 -j MARK --set-xmark "$fwmark" &&
-    iptables -w 2 -t mangle -C BOX_LOCAL -p tcp -m owner --uid-owner 1000 -m multiport --dports 80,443 -j BOX_GMS_PROBE &&
-    iptables -w 2 -t mangle -C BOX_GMS_PROBE -d "${reply#204 }/32" -j MARK --set-xmark "$fwmark" || return 1
-
-  # 检测期间可能切换用户、流量卡或出现新记录. 条件变化时保留系统当前值.
-  [ "$(timeout 3 am get-current-user)" = 0 ] && [ "$(google_data_sim_key)" = "$sim" ] || return 0
-  [ "$(timeout 3 settings --user 0 get secure "$key")" = "$old" ] && google_probe_current || return 0
-  if [ -z "$new" ]; then
-    timeout 3 settings --user 0 delete secure "$key" >/dev/null || return 1
-    new=null
-  else
-    timeout 3 settings --user 0 put secure "$key" "$new" || return 1
-  fi
-  [ "$(timeout 3 settings --user 0 get secure "$key")" = "$new" ] || return 1
-  log Info "已移除当前流量卡的 Google 检测失败记录, 等待系统重新检测."
-}
-
-schedule_google_mobile_cache() {
-  [ "${coloros_google_mobile_cache:-false}" = true ] && [ "$probe_ready" = true ] || return 0
-  # Binder 事务号可能随系统升级变化, 未核实的固件不调用电话服务.
-  if [ "$SECONDS" -ge "$cache_due" ]; then
-    [ "$(getprop ro.build.version.oplusrom)" = V17.0.0 ] && [ "$(getprop ro.build.date.utc)" = 1794045595 ] || return 0
-    if repair_google_mobile_cache; then
-      cache_retry=false
-      cache_due=$((SECONDS + 60))
-    elif [ "$cache_retry" = false ]; then
-      cache_retry=true
-      cache_due=$((SECONDS + 10))
-    else
-      cache_due=$((SECONDS + 60))
-    fi
-  fi
-  # 切网后首次请求可能超时. DNS 的长 TTL 不能推迟重试, 短 TTL 仍优先刷新规则.
-  [ "$deadline" -le "$cache_due" ] || deadline=$cache_due
 }
 
 watch_google_probe() {
@@ -193,17 +113,20 @@ watch_google_probe() {
 
 google_probe_loop() {
   local listener delay deadline event dir name probe_ready retries=0 warned=false
-  local cache_due=0 cache_retry=false
+  local last_a="" last_aaaa="" dns_retry_at
   read -r listener || return 1
   trap 'kill "${listener}" 2>/dev/null' EXIT
   # 规则重建会写入新的脚本 PID, 即使停用后立即重启也能识别过期的监听.
   while google_probe_current; do
     delay=300
+    dns_retry_at=$((SECONDS + delay))
     # 核心退出后端口可能被其他进程占用, 不使用它返回的地址.
     probe_ready=false
     google_probe_controller_ready && probe_ready=true
     sync_google_probe iptables A 32 || delay=15
-    sync_google_probe ip6tables AAAA 128
+    if [ "${ipv6:-false}" = true ] && [ "${cap_tproxy6:-false}" = true ]; then
+      sync_google_probe ip6tables AAAA 128 || { [ "$delay" -le 15 ] || delay=15; }
+    fi
     # 缓存过期时 Mihomo 可能先返回 TTL=1 的旧地址. 最多快速重查两次, 避免持续唤醒.
     if [ "${delay}" -le 2 ] && [ "${retries}" -lt 2 ]; then
       delay=2
@@ -213,7 +136,7 @@ google_probe_loop() {
       retries=0
     fi
     deadline=$((SECONDS + delay))
-    schedule_google_mobile_cache
+    [ "$deadline" -le "$dns_retry_at" ] || deadline=$dns_retry_at
     while [ "${SECONDS}" -lt "${deadline}" ]; do
       if ! read -r -t "$((deadline - SECONDS))" event dir name; then
         kill -0 "${listener}" 2>/dev/null || return 1
@@ -221,8 +144,7 @@ google_probe_loop() {
       fi
       case "${event}" in *D*|*M*|*x*) return 1 ;; esac
       case "${dir}/${name}" in
-        /data/misc/net/rt_tables) cache_due=0; cache_retry=false; break ;;
-        "${runtime_iptables_env}") break ;;
+        /data/misc/net/rt_tables|"${runtime_iptables_env}") break ;;
       esac
     done
   done

@@ -1992,7 +1992,15 @@ setup_coloros_google_probe() {
     whitelist|white) uid_list_has_entries || return 0 ;;
     *) return 0 ;;
   esac
-  dns_should_use_mihomo_forward && dns_udp_enabled && [ "${mihomo_enhanced_mode}" = "redir-host" ] || return 0
+  dns_should_use_mihomo_forward && dns_udp_enabled || return 0
+  local probe_yq dns_mode
+  [ -r "${mihomo_config:-}" ] || return 0
+  probe_yq=$(command -v yq) || probe_yq="${bin_dir}/yq"
+  dns_mode=$("$probe_yq" -r '.dns.enhanced-mode' "$mihomo_config" 2>/dev/null) || {
+    log Warning "无法用 yq 读取 Mihomo DNS 模式, 跳过 Google 检测."
+    return 0
+  }
+  [ "$dns_mode" = redir-host ] || return 0
   grep -q '^com\.oplus\.battery[[:space:]]1000[[:space:]]' "${system_packages_file}" || return 0
 
   # ColorOS 的检测进程与其他系统组件共用 UID, 只将两个端口交给独立的目的地址链.
