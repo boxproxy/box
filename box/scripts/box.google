@@ -1,0 +1,151 @@
+#!/system/bin/sh
+# 由 box.iptables 在双栈规则提交后加载, 只同步 Google 连通性检测的目标地址.
+
+google_probe_answers() {
+  local family="$1" response rows
+  [ "$probe_ready" = true ] || return 1
+  response=$("$probe_curl" -q -fs --noproxy '*' -m 3 "http://127.0.0.1:${probe_port}/dns/query?name=www.google.com&type=${family}") || return 1
+  # NOERROR 空答案是有效结果. 查询、解析失败时不能让管道末尾的 awk 掩盖错误.
+  rows=$(printf '%s\n' "$response" | "$probe_yq" -p=json -r -e '
+    select(.Status == 0 and (.Answer == null or (.Answer | tag == "!!seq"))) |
+    (.Answer // []) | map(select(.name == "www.google.com.") | [.type, .TTL, .data] | @tsv) | join("\n")
+  ' - 2>/dev/null) || return 1
+  printf '%s\n' "$rows" | awk -v family="$family" -v now="$2" '
+      NF != 3 || $2 !~ /^[0-9]+$/ || length($2) > 9 { next }
+      family == "A" && $1 == 1 {
+        if (split($3, octet, "[.]") != 4) next
+        for (i = 1; i <= 4; i++) if (octet[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || octet[i] > 255) next
+        if (octet[1] >= 224 || $3 ~ /^(0|10|127|169[.]254|192[.]168|198[.]1[89])[.]/ ||
+            (octet[1] == 100 && octet[2] >= 64 && octet[2] <= 127) ||
+            (octet[1] == 172 && octet[2] >= 16 && octet[2] <= 31) ||
+            $3 ~ /^(192[.]0[.](0|2)|198[.]51[.]100|203[.]0[.]113)[.]/) next
+        printf "%.0f %s\n", now + $2, $3
+      }
+      family == "AAAA" && $1 == 28 && $3 ~ /^[23][a-f0-9][a-f0-9][a-f0-9]:[a-f0-9:]+$/ {
+        if ($3 ~ /:::|::.*::|[^:]:$/ || $3 ~ /^(2001:(0*|0*db8):|2002:)/) next
+        n = split($3, part, ":")
+        if (index($3, "::") ? n > 8 + ($3 ~ /::$/) : n != 8) next
+        for (i = 1; i <= n; i++) if (length(part[i]) > 4) next
+        printf "%.0f %s\n", now + $2, $3
+      }
+    '
+}
+
+sync_google_probe() {
+  local tool="$1" family="$2" mask="$3" current addr ttl wanted=" " answers expires stale=false
+  current=$("${tool}" -w 2 -t mangle -S BOX_GMS_PROBE) || return 1
+  # 按地址族保存绝对过期时间, 切网失败或连续失败都不能续期.
+  if answers=$(google_probe_answers "$family" "$SECONDS"); then
+    if [ "$family" = A ]; then last_a=$answers; else last_aaaa=$answers; fi
+  else
+    stale=true
+    if [ "$family" = A ]; then answers=$last_a; else answers=$last_aaaa; fi
+    [ "$delay" -le 15 ] || delay=15
+  fi
+  while read -r expires addr; do
+    [ -n "$addr" ] || continue
+    ttl=$((expires - SECONDS))
+    if [ "$stale" = true ]; then
+      [ "$ttl" -gt 0 ] || continue
+      [ "$dns_retry_at" -le "$expires" ] || dns_retry_at=$expires
+    fi
+    if "${tool}" -w 2 -t mangle -C BOX_GMS_PROBE -d "${addr}/${mask}" -j MARK --set-xmark "${fwmark}" 2>/dev/null ||
+       "${tool}" -w 2 -t mangle -A BOX_GMS_PROBE -d "${addr}/${mask}" -j MARK --set-xmark "${fwmark}"; then
+      wanted="${wanted}${addr} "
+      [ "${ttl}" -ge "${delay}" ] || delay="${ttl}"
+    fi
+  done <<EOF
+$answers
+EOF
+  for addr in $(printf '%s\n' "${current}" | awk '$1 == "-A" && $3 == "-d" {split($4,a,"/"); print a[1]}'); do
+    case "${wanted}" in *" ${addr} "*) continue ;; esac
+    "${tool}" -w 2 -t mangle -D BOX_GMS_PROBE -d "${addr}/${mask}" -j MARK --set-xmark "${fwmark}"
+  done
+  if [ "${family}" = A ] && [ "${wanted}" = " " ]; then
+    [ "${warned}" = true ] || log Warning "未取得 Google 检测地址, 请检查 Mihomo 本地控制器和 DNS."
+    warned=true
+    [ "$delay" -le 15 ] || delay=15
+  elif [ "${family}" = A ]; then
+    warned=false
+  fi
+  return 0
+}
+
+google_probe_current() {
+  grep -qx "google_probe_id=\"$$\"" "$runtime_iptables_env" 2>/dev/null
+}
+
+google_probe_controller_ready() {
+  ss -lntp | awk -v port=":$probe_port$" '$4 ~ port && /mihomo/ { found=1 } END { exit !found }'
+}
+
+watch_google_probe() {
+  local bin_dir="$1" mihomo_config="$2" runtime_iptables_env="$3" fwmark="$4"
+  local probe_curl probe_yq controller probe_port
+  # 重载时等上一轮退出, 防止新旧进程同时修改同一条链.
+  flock 8 || return 1
+  probe_curl=$(command -v curl) || probe_curl="${bin_dir}/curl"
+  probe_yq=$(command -v yq) || probe_yq="${bin_dir}/yq"
+  if [ ! -x "${probe_curl}" ] || [ ! -x "${probe_yq}" ]; then
+    log Warning "ColorOS Google 检测需要 curl 和 yq, 本次跳过."
+    return 1
+  fi
+  # 只查询本机免认证控制器, 不把密钥放进命令行.
+  controller=$("${probe_yq}" -r 'select((.secret // "") == "") | .external-controller // ""' "${mihomo_config}") || return 1
+  probe_port=${controller##*:}
+  case "${controller%:*}" in
+    127.0.0.1|0.0.0.0|localhost|'') ;;
+    *) log Warning "ColorOS Google 检测仅使用 Mihomo 本地控制器."; return 1 ;;
+  esac
+  case "${probe_port}" in
+    ''|*[!0-9]*) log Warning "未找到可匿名访问的 Mihomo 本地控制器, 跳过 Google 检测."; return 1 ;;
+  esac
+  [ "${probe_port}" -gt 0 ] && [ "${probe_port}" -le 65535 ] || return 1
+
+  # 将监听进程的 PID 和事件放在同一管道, 退出时只停止本次监听.
+  (
+    printf '%s\n' "$BASHPID"
+    set -- "${runtime_iptables_env%/*}:nwmdDM"
+    [ ! -d /data/misc/net ] || set -- /data/misc/net:nwm "$@"
+    exec inotifyd - "$@"
+  ) 8<&- | google_probe_loop
+}
+
+google_probe_loop() {
+  local listener delay deadline event dir name probe_ready retries=0 warned=false
+  local last_a="" last_aaaa="" dns_retry_at
+  read -r listener || return 1
+  trap 'kill "${listener}" 2>/dev/null' EXIT
+  # 规则重建会写入新的脚本 PID, 即使停用后立即重启也能识别过期的监听.
+  while google_probe_current; do
+    delay=300
+    dns_retry_at=$((SECONDS + delay))
+    # 核心退出后端口可能被其他进程占用, 不使用它返回的地址.
+    probe_ready=false
+    google_probe_controller_ready && probe_ready=true
+    sync_google_probe iptables A 32 || delay=15
+    if [ "${ipv6:-false}" = true ] && [ "${cap_tproxy6:-false}" = true ]; then
+      sync_google_probe ip6tables AAAA 128 || { [ "$delay" -le 15 ] || delay=15; }
+    fi
+    # 缓存过期时 Mihomo 可能先返回 TTL=1 的旧地址. 最多快速重查两次, 避免持续唤醒.
+    if [ "${delay}" -le 2 ] && [ "${retries}" -lt 2 ]; then
+      delay=2
+      retries=$((retries + 1))
+    else
+      [ "${delay}" -ge 15 ] || delay=15
+      retries=0
+    fi
+    deadline=$((SECONDS + delay))
+    [ "$deadline" -le "$dns_retry_at" ] || deadline=$dns_retry_at
+    while [ "${SECONDS}" -lt "${deadline}" ]; do
+      if ! read -r -t "$((deadline - SECONDS))" event dir name; then
+        kill -0 "${listener}" 2>/dev/null || return 1
+        break
+      fi
+      case "${event}" in *D*|*M*|*x*) return 1 ;; esac
+      case "${dir}/${name}" in
+        /data/misc/net/rt_tables|"${runtime_iptables_env}") break ;;
+      esac
+    done
+  done
+}

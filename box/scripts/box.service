@@ -1052,10 +1052,11 @@ prepare_mihomo() {
   sed_file_if_changed "${mihomo_config}" -E "s/(tproxy-port: )[0-9]+/\1${tproxy_port}/"
   sed_file_if_changed "${mihomo_config}" -E "s/(redir-port: )[0-9]+/\1${redir_port}/"
 
-  mihomo_enhanced_mode=$(busybox awk '!/^ *#/ && /enhanced-mode: / { print $2 }' "${mihomo_config}" 2>/dev/null)
+  mihomo_enhanced_mode=$(busybox awk '!/^ *#/ && /enhanced-mode: / { gsub(/["\047]/, "", $2); print $2 }' "${mihomo_config}" 2>/dev/null)
   if [ -z "${mihomo_enhanced_mode}" ]; then
     # 添加 enhanced-mode: fake-ip
     sed_file_if_changed "${mihomo_config}" "/^dns:/a \  enhanced-mode: fake-ip"
+    mihomo_enhanced_mode=fake-ip
     log Debug "已添加 enhanced-mode: fake-ip"
   fi
 
@@ -1588,16 +1589,23 @@ case "$1" in
     stop_box
     wait "${_r_ipt}" 2>/dev/null
 
-    start_box &
-    _r_sb=$!
-    "${scripts_dir}/box.iptables" renew >/dev/null 2>&1 &
-    _r_ipt=$!
-    wait "${_r_sb}"; _r_rc=$?
-    wait "${_r_ipt}" 2>/dev/null
+    # 探测规则依赖 start_box 生成的 UID 列表和最终 DNS 模式.
+    if [[ "${coloros_google_probe:-false}" = true && "$bin_name" = mihomo &&
+          "$network_mode" = tproxy && "$proxy_mode" == @(whitelist|white) ]]; then
+      ( start_box ) && "${scripts_dir}/box.iptables" renew >/dev/null 2>&1
+      _r_rc=$?
+    else
+      start_box &
+      _r_sb=$!
+      "${scripts_dir}/box.iptables" renew >/dev/null 2>&1 &
+      _r_ipt=$!
+      wait "${_r_sb}"; _r_rc=$?
+      wait "${_r_ipt}" 2>/dev/null
+    fi
     if [ "${_r_rc}" -eq 0 ]; then
       $scripts_dir/box.tool webroot >/dev/null 2>&1
     else
-      log Error "核心启动失败，回滚 iptables 规则。"
+      log Error "核心启动或规则更新失败，回滚 iptables 规则。"
       "${scripts_dir}/box.iptables" disable >/dev/null 2>&1
     fi
     ;;
